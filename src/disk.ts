@@ -1512,12 +1512,16 @@ class Disk extends Linker<{ folderUri: vscode.Uri; projectManager: ProjectManage
                                             return;
                                         }
                                         await projectManager.write(path, content);
-                                        // dirtify if the file is open in an editor
+
+                                        // dirtify if the file is open in an editor, else save: closed
+                                        // files have no editor save to persist the write
                                         const doc = vscode.workspace.textDocuments.find(
                                             (d) => d.uri.path === op.uri.path
                                         );
                                         if (doc) {
                                             this._dirty(doc);
+                                        } else {
+                                            projectManager.save(path);
                                         }
                                         return;
                                     }
@@ -1617,10 +1621,13 @@ class Disk extends Linker<{ folderUri: vscode.Uri; projectManager: ProjectManage
                                     }
                                     await projectManager.write(path, content);
 
-                                    // dirtify if file was opened while change was deferred
+                                    // dirtify if file was opened while change was deferred, else save:
+                                    // closed files have no editor save to persist the write
                                     const doc = vscode.workspace.textDocuments.find((d) => d.uri.path === op.uri.path);
                                     if (doc) {
                                         this._dirty(doc);
+                                    } else {
+                                        projectManager.save(path);
                                     }
 
                                     return Promise.resolve();
@@ -1856,6 +1863,9 @@ class Disk extends Linker<{ folderUri: vscode.Uri; projectManager: ProjectManage
             fetched.set(f.uniqueId, err ? new Uint8Array() : buffer.from(norm(buffer.toString(buf))));
         });
 
+        // stubs whose disk content differs from the saved file — resolved against the live doc below
+        const diverged: [string, vscode.Uri, string][] = [];
+
         // write files to disk — folders first (parents before descendants), then files, via worker pool
         const writeAll = (entries: typeof ordered, type: 'file' | 'folder') =>
             pool(entries, WRITE_CONCURRENCY, async ([path, file]) => {
@@ -1869,6 +1879,15 @@ class Disk extends Linker<{ folderUri: vscode.Uri; projectManager: ProjectManage
                     content = buffer.from(file.doc.text);
                 } else if (file.type === 'stub') {
                     content = fetched.get(file.uniqueId) ?? new Uint8Array();
+                    if (!this._pullPush && !this._ignoring(uri) && !this._isOpen(uri)) {
+                        const [, raw] = await tryCatch(Promise.resolve(vscode.workspace.fs.readFile(uri)));
+                        const local = raw ? norm(buffer.toString(raw)) : undefined;
+                        if (local !== undefined && local !== buffer.toString(content)) {
+                            diverged.push([path, uri, local]);
+                            updatingDiskNext();
+                            return;
+                        }
+                    }
                 } else {
                     content = new Uint8Array();
                 }
@@ -1877,6 +1896,38 @@ class Disk extends Linker<{ folderUri: vscode.Uri; projectManager: ProjectManage
             });
         await writeAll(folders, 'folder');
         await writeAll(files, 'file');
+
+        // a pushed but unsaved edit is newer than the saved file: keep it if the live
+        // doc has it, otherwise let the user choose. runs before the watchers start
+        for (const [path, uri, local] of diverged) {
+            const file = await projectManager.subscribe(path);
+            if (!file) {
+                continue;
+            }
+            if (file.doc.text === local) {
+                projectManager.save(path);
+                continue;
+            }
+            let choice: string | undefined;
+            do {
+                choice = await vscode.window.showWarningMessage(
+                    `${path} on disk differs from PlayCanvas.`,
+                    'Keep Local',
+                    'Use Remote',
+                    'Compare'
+                );
+                if (choice === 'Compare') {
+                    const remote = await vscode.workspace.openTextDocument({ content: file.doc.text });
+                    await vscode.commands.executeCommand('vscode.diff', remote.uri, uri, `${path} (remote ↔ local)`);
+                }
+            } while (choice === 'Compare');
+            if (choice === 'Keep Local') {
+                await projectManager.write(path, buffer.from(local));
+                projectManager.save(path);
+            } else if (choice === 'Use Remote') {
+                await this._create(uri, 'file', buffer.from(file.doc.text));
+            }
+        }
 
         // parse ignore file (after disk write so stub content is available)
         const ignoreFile = projectManager.files.get(Disk.IGNORE_FILE);
