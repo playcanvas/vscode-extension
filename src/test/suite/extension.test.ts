@@ -1606,6 +1606,7 @@ suite('extension', () => {
         const updated = assertOpsPromise(`documents:${asset.uniqueId}`, [
             [3, 'ATOMIC', { d: 6 }] // replace "SAMPLE" with "ATOMIC" at offset 3
         ]);
+        const saved = waitForEmit('asset:file:save', (args) => args[0] === asset.name, 'atomic write save');
 
         // simulate atomic write: write temp file outside workspace, then rename over existing
         const tmpUri = vscode.Uri.file(`/tmp/claude/atomic_write_closed.js`);
@@ -1613,8 +1614,10 @@ suite('extension', () => {
         await vscode.workspace.fs.writeFile(tmpUri, buffer.from(newContent));
         await vscode.workspace.fs.rename(tmpUri, uri, { overwrite: true });
 
-        // wait for remote update to be detected
+        // wait for remote update to be detected and saved
         await assertResolves(updated, 'sharedb.op');
+        await saved;
+        assert.strictEqual(asset.file?.hash, hash(newContent), 'saved hash should match the atomic write');
 
         // verify no new asset was created (atomic write, not new asset)
         assert.strictEqual(rest.assetCreate.callCount, createsBefore, 'should not call assetCreate for atomic write');
@@ -1656,7 +1659,7 @@ suite('extension', () => {
         assert.strictEqual(rest.assetCreate.callCount, createsBefore, 'should not call assetCreate for atomic write');
     });
 
-    test('file change - no auto-save on external', async () => {
+    test('file change - closed external change saves', async () => {
         // get folder uri
         const folderUri = vscode.workspace.workspaceFolders?.[0]?.uri;
         assert.ok(folderUri, 'workspace folder should exist');
@@ -1671,25 +1674,19 @@ suite('extension', () => {
         const uri = vscode.Uri.joinPath(folderUri, asset.name);
 
         // create update promise
-        const newContent = `// CLOSED NO SAVE\n${document}`;
+        const newContent = `// CLOSED SAVE\n${document}`;
         const updated = assertOpsPromise(`documents:${asset.uniqueId}`, [
-            [3, 'CLOSED NO SAVE\n// '] // minimal diff insert at offset 3 (after common prefix "// ")
+            [3, 'CLOSED SAVE\n// '] // minimal diff insert at offset 3 (after common prefix "// ")
         ]);
-
-        // reset sendRaw history
-        sharedb.sendRaw.resetHistory();
+        const saved = waitForEmit('asset:file:save', (args) => args[0] === asset.name, 'external change save');
 
         // make external change by writing to file directly
-        const processed = waitForMutex((keys) => keys.includes(asset.name), 'external closed file change');
         await vscode.workspace.fs.writeFile(uri, buffer.from(newContent));
 
-        // wait for remote update to be detected
+        // closed files have no editor save, so the watcher saves the pushed change
         await assertResolves(updated, 'sharedb.op');
-        await processed;
-
-        // verify no doc:save was sent (no auto-save on external change)
-        const saveCalls = sharedb.sendRaw.getCalls().filter((c) => `${c.args[0]}`.startsWith('doc:save:'));
-        assert.strictEqual(saveCalls.length, 0, 'should not send doc:save for external closed file change');
+        await saved;
+        assert.strictEqual(asset.file?.hash, hash(newContent), 'saved hash should match the external change');
     });
 
     test('file open - typing before subscribe reverts without OT submit', async () => {
@@ -3971,6 +3968,7 @@ suite('rename recovery', () => {
 
     teardown(async () => {
         mocks.restore();
+        resetWindowStubs();
         rest.resetFailures();
         sharedb.resetAdversarial();
         await disk?.unlink();
@@ -4165,4 +4163,63 @@ suite('rename recovery', () => {
         assert.strictEqual(documents.get(source.uniqueId), 'edited\n', 'edit reaches the server');
         assert.strictEqual(buffer.toString(await vscode.workspace.fs.readFile(uri)), 'edited\n', 'disk keeps the edit');
     });
+
+    test('link keeps a local file that matches the unsaved live doc and saves it', async () => {
+        mocks.stub(vscode.commands, 'registerCommand').returns(new vscode.Disposable(() => undefined));
+        const uri = vscode.Uri.joinPath(work, source.name);
+
+        // pushed earlier but never saved: live doc and disk hold the edit, s3 the original
+        documents.set(source.uniqueId, 'edited\n');
+        mocks.stub(pm, 'fetchContent').resolves(new TextEncoder().encode('original\n'));
+        await vscode.workspace.fs.writeFile(uri, buffer.from('edited\n'));
+        const saved = new Deferred<void>();
+        const onSave = events.on('asset:file:save', (p) => {
+            if (p === source.name) {
+                saved.resolve();
+            }
+        });
+
+        disk = new Disk({ events });
+        await disk.link({ folderUri: work, projectManager: pm, types: typeFiles });
+        const [err] = await tryCatch(withTimeout(saved.promise, DEFAULT_TIMEOUT, 'link save'));
+        events.off('asset:file:save', onSave);
+
+        assert.strictEqual(buffer.toString(await vscode.workspace.fs.readFile(uri)), 'edited\n', 'disk keeps the edit');
+        assert.ifError(err);
+        assert.strictEqual(source.file?.hash, hash('edited\n'), 'edit is saved');
+    });
+
+    for (const choice of ['Keep Local', 'Use Remote']) {
+        test(`link prompts when a local file differs from saved and live (${choice})`, async () => {
+            mocks.stub(vscode.commands, 'registerCommand').returns(new vscode.Disposable(() => undefined));
+            const uri = vscode.Uri.joinPath(work, source.name);
+            documents.set(source.uniqueId, 'remote\n');
+            mocks.stub(pm, 'fetchContent').resolves(new TextEncoder().encode('original\n'));
+            await vscode.workspace.fs.writeFile(uri, buffer.from('local\n'));
+            warningMessageStub.resetHistory();
+            warningMessageStub.onFirstCall().resolves('Compare' as unknown as vscode.MessageItem);
+            warningMessageStub.onSecondCall().resolves(choice as unknown as vscode.MessageItem);
+            const execute = vscode.commands.executeCommand as sinon.SinonStub;
+            execute.resetHistory();
+
+            // a real diff leaves the local file open, which skips the prompt in the next case
+            execute.withArgs('vscode.diff').resolves(undefined);
+
+            disk = new Disk({ events });
+            await disk.link({ folderUri: work, projectManager: pm, types: typeFiles });
+
+            assert.strictEqual(warningMessageStub.callCount, 2, 'prompt reopens after compare');
+            assert.ok(
+                execute.calledWith(
+                    'vscode.diff',
+                    sinon.match.any,
+                    sinon.match((u) => `${u}` === `${uri}`)
+                ),
+                'compare opens a diff against the local file'
+            );
+            const expected = choice === 'Keep Local' ? 'local\n' : 'remote\n';
+            assert.strictEqual(buffer.toString(await vscode.workspace.fs.readFile(uri)), expected, 'disk content');
+            assert.strictEqual(documents.get(source.uniqueId), expected, 'live doc content');
+        });
+    }
 });
