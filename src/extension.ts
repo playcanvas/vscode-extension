@@ -89,10 +89,14 @@ export const activate = async (context: vscode.ExtensionContext) => {
 
     // root uri
     // FIXME: need to use file schema - plugin not loading types correctly with vscode-data:///
-    // ! This cannot be tested as ROOT_FOLDER overrides it in tests
+    
+    // ! The configured root directory uses a file URI; ROOT_FOLDER is a test override.
+    const rootDir = config.get<string>('rootDir');
     const rootUri = ROOT_FOLDER
         ? vscode.Uri.parse(`${ROOT_FOLDER}/${ENV}`)
-        : vscode.Uri.parse(config.get<string>('rootDir') || `${context.globalStorageUri.path}/${ENV}`);
+        : rootDir
+             ? vscode.Uri.file(rootDir)
+             : vscode.Uri.parse(`${context.globalStorageUri.path}/${ENV}`);
 
     // experimental git-style pull/push sync (native only; off by default)
     const pullPush = !WEB && config.get<string>('syncMode') === 'pullpush';
